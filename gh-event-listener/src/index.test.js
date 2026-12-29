@@ -1439,3 +1439,96 @@ describe("run – OpenClaw sendEvent fails", () => {
     expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
   });
 });
+
+// ── run: mention without latest_comment_url on a PR conversation comment ────
+// Recorded 2026-12-29 on Husterknupp/kindheitsbuch-ephraim-jaron#16: GitHub
+// delivered a "mention" notification with latest_comment_url === null for a
+// plain conversation comment. resolveActor's fallback found the comment, but
+// acquireLock only looked at inline review comments, found none, and the
+// event was skipped every minute as "no lockable comment".
+
+describe("run – mention without latest_comment_url (conversation comment)", () => {
+  const COMMENT_API_URL =
+    "https://api.github.com/repos/Husterknupp/hotel-metropol-incubator/issues/comments/8188255168";
+
+  function notifWithoutCommentUrl() {
+    return makeNotification({
+      reason: "mention",
+      subject: { latest_comment_url: null },
+    });
+  }
+
+  test("locks the conversation comment, sends the event with its URL, marks read", () => {
+    const notif = notifWithoutCommentUrl();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue({
+        id: 8188255168,
+        url: COMMENT_API_URL,
+        created_at: "2026-12-29T14:10:46Z",
+        user: { login: "Husterknupp" },
+      }),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(ghAdapter.addReaction).toHaveBeenCalledWith(
+      expect.objectContaining({ commentId: "8188255168", content: "eyes" })
+    );
+    expect(ghAdapter.addPrReviewCommentReaction).not.toHaveBeenCalled();
+    expect(oclAdapter.sendEvent).toHaveBeenCalledWith(
+      expect.stringContaining(`at ${COMMENT_API_URL}`),
+      { deliver: false }
+    );
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+  });
+
+  test("locks whichever stream holds the newest comment", () => {
+    const notif = notifWithoutCommentUrl();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue({
+        id: 1,
+        url: COMMENT_API_URL,
+        created_at: "2026-12-29T10:00:00Z",
+        user: { login: "Husterknupp" },
+      }),
+      getLatestPrReviewComment: jest.fn().mockReturnValue({
+        id: 9001,
+        created_at: "2026-12-29T11:00:00Z",
+        user: { login: "Husterknupp" },
+      }),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(ghAdapter.addPrReviewCommentReaction).toHaveBeenCalledWith(
+      expect.objectContaining({ commentId: "9001" })
+    );
+    expect(ghAdapter.addReaction).not.toHaveBeenCalled();
+    expect(oclAdapter.sendEvent).toHaveBeenCalled();
+  });
+
+  test("skips without sending when the newest comment is already locked", () => {
+    const notif = notifWithoutCommentUrl();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue({
+        id: 8188255168,
+        url: COMMENT_API_URL,
+        created_at: "2026-12-29T14:10:46Z",
+        user: { login: "Husterknupp" },
+      }),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+      getReactions: jest.fn().mockReturnValue([{ id: 1, content: "eyes" }]),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
+  });
+});

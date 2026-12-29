@@ -124,6 +124,39 @@ function classifyNotification(notification) {
 }
 
 /**
+ * Newest comment on the notification's issue/PR across both comment streams:
+ * general conversation (/issues/{n}/comments) and, for PRs, inline review
+ * comments (/pulls/{n}/comments). Returns {comment, stream} with stream
+ * "issue" or "pr_review", or null if there is no comment at all.
+ *
+ * Used whenever a mention/comment notification arrives without
+ * latest_comment_url. resolveActor and acquireLock must agree on the same
+ * comment — otherwise the actor is resolved from a conversation comment while
+ * the lock looks only at inline comments, finds none, and the event is skipped
+ * forever (kindheitsbuch-ephraim-jaron#16, 2026-12-29).
+ */
+function getNewestComment(notification, ghAdapter) {
+  const subjectUrl = notification.subject?.url;
+  if (!subjectUrl) return null;
+  const { owner, repo } = parseRepo(notification);
+  const issueNumber = subjectUrl.split("/").pop();
+  const candidates = [];
+  const latestIssueComment = ghAdapter.getLatestIssueComment({ owner, repo, issueNumber });
+  if (latestIssueComment) candidates.push({ comment: latestIssueComment, stream: "issue" });
+  if (notification.subject?.type === "PullRequest") {
+    const latestReviewComment = ghAdapter.getLatestPrReviewComment({
+      owner,
+      repo,
+      prNumber: issueNumber,
+    });
+    if (latestReviewComment) candidates.push({ comment: latestReviewComment, stream: "pr_review" });
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => new Date(b.comment.created_at) - new Date(a.comment.created_at));
+  return candidates[0];
+}
+
+/**
  * Determine the actor who triggered this notification.
  *
  * The GitHub Notifications API does NOT include an actor field in the response.
@@ -163,24 +196,8 @@ function resolveActor(notification, ghAdapter) {
     // thread) and fixtures/stale-mention-inline-review/ (genuine new inline
     // review comment), both recorded 2026-07-17 on
     // party-insights-shenanigans#54.
-    if (subjectUrl) {
-      const { owner, repo } = parseRepo(notification);
-      const issueNumber = subjectUrl.split("/").pop();
-      const candidates = [];
-      const latestIssueComment = ghAdapter.getLatestIssueComment({ owner, repo, issueNumber });
-      if (latestIssueComment) candidates.push(latestIssueComment);
-      if (notification.subject?.type === "PullRequest") {
-        const latestReviewComment = ghAdapter.getLatestPrReviewComment({
-          owner,
-          repo,
-          prNumber: issueNumber,
-        });
-        if (latestReviewComment) candidates.push(latestReviewComment);
-      }
-      if (candidates.length === 0) return null;
-      candidates.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-      return candidates[0].user.login;
-    }
+    const newest = getNewestComment(notification, ghAdapter);
+    return newest ? newest.comment.user.login : null;
   }
 
   if (reason === "author") {
@@ -280,13 +297,14 @@ const CHANNEL_INSTRUCTION =
 /**
  * Build the agent event message for a given notification.
  */
-function buildEventMessage(kind, notification) {
+function buildEventMessage(kind, notification, lock = null) {
   const repoFull = notification.repository?.full_name;
   const number = notification.subject?.url?.split("/").pop();
   // The notification payload already carries a direct API URL to the comment
   // that triggered it. Passing it through spares the agent an expensive search
   // to locate the right comment — no extra endpoint call needed.
-  const commentUrl = notification.subject?.latest_comment_url;
+  // When GitHub left it out, use the comment acquireLock resolved instead.
+  const commentUrl = notification.subject?.latest_comment_url || lock?.commentUrl;
 
   let base;
   if (kind === "comment") {
@@ -383,6 +401,26 @@ function acquireLock(notification, ghAdapter) {
     if (alreadyLocked) return null;
     ghAdapter.addIssueReaction({ owner, repo, issueNumber, content: LOCK_REACTION });
     return { commentId: issueNumber, lockType: "issue_subject" };
+  }
+
+  // mention/comment without latest_comment_url: lock the same newest comment
+  // resolveActor used, whichever stream it is in.
+  const reason = notification.reason;
+  if (reason === "mention" || reason === "comment") {
+    const newest = getNewestComment(notification, ghAdapter);
+    if (!newest) return null;
+    const commentId = String(newest.comment.id);
+    const commentUrl = newest.comment.url || null;
+    if (newest.stream === "issue") {
+      const existing = ghAdapter.getReactions({ owner, repo, commentId });
+      if (existing.some((r) => r.content === LOCK_REACTION)) return null;
+      ghAdapter.addReaction({ owner, repo, commentId, content: LOCK_REACTION });
+      return { commentId, lockType: "issue", commentUrl };
+    }
+    const existing = ghAdapter.getPrReviewCommentReactions({ owner, repo, commentId });
+    if (existing.some((r) => r.content === LOCK_REACTION)) return null;
+    ghAdapter.addPrReviewCommentReaction({ owner, repo, commentId, content: LOCK_REACTION });
+    return { commentId, lockType: "pr_review", commentUrl };
   }
 
   // Fallback: PR review comment (inline diff comment)
@@ -743,7 +781,7 @@ function run(ghAdapter = gh, oclAdapter = openclaw) {
     }
 
     // Build and send event
-    const message = buildEventMessage(kind, notification);
+    const message = buildEventMessage(kind, notification, lock);
     if (!message) {
       log("no_op", `Could not build event message for: ${notification.id}`);
       releaseLock(notification, lock, ghAdapter);
