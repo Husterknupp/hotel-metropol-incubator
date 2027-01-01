@@ -36,6 +36,10 @@ function makeBaseGhAdapter(overrides = {}) {
     getPrReviewCommentReactions: jest.fn().mockReturnValue([]),
     addPrReviewCommentReaction: jest.fn(),
     removePrReviewCommentReaction: jest.fn(),
+    getLatestPrReviewWithBody: jest.fn().mockReturnValue(null),
+    getReviewReactions: jest.fn().mockReturnValue([]),
+    addReviewReaction: jest.fn(),
+    removeReviewReaction: jest.fn(),
     ...overrides,
   };
 }
