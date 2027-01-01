@@ -124,16 +124,22 @@ function classifyNotification(notification) {
 }
 
 /**
- * Newest comment on the notification's issue/PR across both comment streams:
+ * Newest comment on the notification's issue/PR across all comment streams:
  * general conversation (/issues/{n}/comments) and, for PRs, inline review
- * comments (/pulls/{n}/comments). Returns {comment, stream} with stream
- * "issue" or "pr_review", or null if there is no comment at all.
+ * comments (/pulls/{n}/comments) and submitted reviews with a body text
+ * (/pulls/{n}/reviews). Returns {comment, stream} with stream "issue",
+ * "pr_review" or "review", or null if there is no comment at all.
+ *
+ * Reviews count since 2026-12-31 (a private repo, PR #21): an approval
+ * with "Merge, and deploy please" arrived as a "comment" notification without
+ * latest_comment_url; without the review stream our own older conversation
+ * comment was the newest, and the approval was dropped as a self-echo.
  *
  * Used whenever a mention/comment notification arrives without
  * latest_comment_url. resolveActor and acquireLock must agree on the same
  * comment — otherwise the actor is resolved from a conversation comment while
  * the lock looks only at inline comments, finds none, and the event is skipped
- * forever (kindheitsbuch-ephraim-jaron#16, 2026-12-29).
+ * forever (PR #16 of a private repo, 2026-12-29).
  */
 function getNewestComment(notification, ghAdapter) {
   const subjectUrl = notification.subject?.url;
@@ -150,6 +156,25 @@ function getNewestComment(notification, ghAdapter) {
       prNumber: issueNumber,
     });
     if (latestReviewComment) candidates.push({ comment: latestReviewComment, stream: "pr_review" });
+    const latestReview = ghAdapter.getLatestPrReviewWithBody({
+      owner,
+      repo,
+      prNumber: issueNumber,
+    });
+    if (latestReview) {
+      // Normalised to the comment shape the callers use. created_at is the
+      // submission time; url is the review's API URL for the agent event.
+      candidates.push({
+        comment: {
+          id: latestReview.id,
+          node_id: latestReview.node_id,
+          user: latestReview.user,
+          created_at: latestReview.submitted_at,
+          url: `https://api.github.com/repos/${owner}/${repo}/pulls/${issueNumber}/reviews/${latestReview.id}`,
+        },
+        stream: "review",
+      });
+    }
   }
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => new Date(b.comment.created_at) - new Date(a.comment.created_at));
@@ -307,7 +332,10 @@ function buildEventMessage(kind, notification, lock = null) {
   const commentUrl = notification.subject?.latest_comment_url || lock?.commentUrl;
 
   let base;
-  if (kind === "comment") {
+  if (kind === "comment" && lock?.lockType === "review") {
+    base = `React to ${TRUSTED_ACTOR}'s review on PR #${number} (repo ${repoFull})`;
+    if (commentUrl) base += ` at ${commentUrl}`;
+  } else if (kind === "comment") {
     base = `React to ${TRUSTED_ACTOR}'s GitHub comment (repo ${repoFull})`;
     if (commentUrl) base += ` at ${commentUrl}`;
   } else if (kind === "issue") {
@@ -365,6 +393,14 @@ function buildWarningMessage(actor, repoFull) {
 }
 
 /**
+ * Returned by acquireLock when the target already carries our lock reaction,
+ * as opposed to null (nothing lockable found). The two need different
+ * handling in run(): an already-locked thread was handled before and can be
+ * marked read; "nothing lockable" may be a bug and stays visible in the log.
+ */
+const ALREADY_LOCKED = Object.freeze({ alreadyLocked: true });
+
+/**
  * Attempt to set the lock reaction on the notification's latest comment.
  * For standard comments: uses latest_comment_url → /issues/comments endpoint.
  * For a genuine assignment/review_request (latest_comment_url === subject.url,
@@ -373,8 +409,8 @@ function buildWarningMessage(actor, repoFull) {
  * For PR review comments (latest_comment_url=null): fetches the latest inline
  * diff comment and uses /pulls/comments endpoint.
  *
- * Returns a lock object {commentId, lockType} on success, null if already locked
- * or no lockable comment found.
+ * Returns a lock object {commentId, lockType} on success, ALREADY_LOCKED if the
+ * target already carries our lock, or null if no lockable comment was found.
  */
 function acquireLock(notification, ghAdapter) {
   const { owner, repo } = parseRepo(notification);
@@ -386,7 +422,7 @@ function acquireLock(notification, ghAdapter) {
     const commentId = latestCommentUrl.split("/").pop();
     const existing = ghAdapter.getReactions({ owner, repo, commentId });
     const alreadyLocked = existing.some((r) => r.content === LOCK_REACTION);
-    if (alreadyLocked) return null;
+    if (alreadyLocked) return ALREADY_LOCKED;
     ghAdapter.addReaction({ owner, repo, commentId, content: LOCK_REACTION });
     return { commentId, lockType: "issue" };
   }
@@ -398,7 +434,7 @@ function acquireLock(notification, ghAdapter) {
     const issueNumber = subjectUrl.split("/").pop();
     const existing = ghAdapter.getIssueReactions({ owner, repo, issueNumber });
     const alreadyLocked = existing.some((r) => r.content === LOCK_REACTION);
-    if (alreadyLocked) return null;
+    if (alreadyLocked) return ALREADY_LOCKED;
     ghAdapter.addIssueReaction({ owner, repo, issueNumber, content: LOCK_REACTION });
     return { commentId: issueNumber, lockType: "issue_subject" };
   }
@@ -411,14 +447,21 @@ function acquireLock(notification, ghAdapter) {
     if (!newest) return null;
     const commentId = String(newest.comment.id);
     const commentUrl = newest.comment.url || null;
+    if (newest.stream === "review") {
+      const nodeId = newest.comment.node_id;
+      const existing = ghAdapter.getReviewReactions({ nodeId });
+      if (existing.some((r) => r.content === LOCK_REACTION)) return ALREADY_LOCKED;
+      ghAdapter.addReviewReaction({ nodeId, content: LOCK_REACTION });
+      return { commentId: nodeId, lockType: "review", commentUrl };
+    }
     if (newest.stream === "issue") {
       const existing = ghAdapter.getReactions({ owner, repo, commentId });
-      if (existing.some((r) => r.content === LOCK_REACTION)) return null;
+      if (existing.some((r) => r.content === LOCK_REACTION)) return ALREADY_LOCKED;
       ghAdapter.addReaction({ owner, repo, commentId, content: LOCK_REACTION });
       return { commentId, lockType: "issue", commentUrl };
     }
     const existing = ghAdapter.getPrReviewCommentReactions({ owner, repo, commentId });
-    if (existing.some((r) => r.content === LOCK_REACTION)) return null;
+    if (existing.some((r) => r.content === LOCK_REACTION)) return ALREADY_LOCKED;
     ghAdapter.addPrReviewCommentReaction({ owner, repo, commentId, content: LOCK_REACTION });
     return { commentId, lockType: "pr_review", commentUrl };
   }
@@ -434,7 +477,7 @@ function acquireLock(notification, ghAdapter) {
   const commentId = String(latest.id);
   const existing = ghAdapter.getPrReviewCommentReactions({ owner, repo, commentId });
   const alreadyLocked = existing.some((r) => r.content === LOCK_REACTION);
-  if (alreadyLocked) return null;
+  if (alreadyLocked) return ALREADY_LOCKED;
 
   ghAdapter.addPrReviewCommentReaction({ owner, repo, commentId, content: LOCK_REACTION });
   return { commentId, lockType: "pr_review" };
@@ -449,7 +492,9 @@ function releaseLock(notification, lock, ghAdapter) {
   const { owner, repo } = parseRepo(notification);
   const { commentId, lockType } = lock;
 
-  if (lockType === "pr_review") {
+  if (lockType === "review") {
+    ghAdapter.removeReviewReaction({ nodeId: commentId, content: LOCK_REACTION });
+  } else if (lockType === "pr_review") {
     const reactions = ghAdapter.getPrReviewCommentReactions({ owner, repo, commentId });
     const ours = reactions.find((r) => r.content === LOCK_REACTION);
     if (ours) {
@@ -485,7 +530,9 @@ function addOutcomeReaction(notification, lock, ghAdapter, content) {
   const { owner, repo } = parseRepo(notification);
   const { commentId, lockType } = lock;
 
-  if (lockType === "pr_review") {
+  if (lockType === "review") {
+    ghAdapter.addReviewReaction({ nodeId: commentId, content });
+  } else if (lockType === "pr_review") {
     ghAdapter.addPrReviewCommentReaction({ owner, repo, commentId, content });
   } else if (lockType === "issue_subject") {
     ghAdapter.addIssueReaction({ owner, repo, issueNumber: commentId, content });
@@ -775,8 +822,18 @@ function run(ghAdapter = gh, oclAdapter = openclaw) {
       continue;
     }
 
+    if (lock === ALREADY_LOCKED) {
+      // Handled before (our lock is on it). GitHub resurfaces the thread on
+      // any later activity — e.g. a PR closing issue #1 re-flagged its old
+      // assignment on 2026-12-31 and it was re-checked every minute for a
+      // day. The lock already prevents a second dispatch, so mark it read.
+      log("no_op", `Already locked, marking read: ${notification.id}`);
+      ghAdapter.markThreadRead(notification.id);
+      continue;
+    }
+
     if (!lock) {
-      log("no_op", `Already locked or no lockable comment: ${notification.id}`);
+      log("no_op", `No lockable comment: ${notification.id}`);
       continue;
     }
 
@@ -854,6 +911,7 @@ module.exports = {
   buildPrReviewBatchMessage,
   buildWarningMessage,
   acquireLock,
+  ALREADY_LOCKED,
   releaseLock,
   addOutcomeReaction,
   handlePrReviewCommentBatch,

@@ -172,6 +172,94 @@ function getResolvedReviewCommentIds({ owner, repo, prNumber }) {
 }
 
 /**
+ * Returns the newest submitted PR review that carries a body text, or null.
+ *
+ * An approval or "request changes" with a text ("Lgtm. Merge, and deploy
+ * please") is a review object, not a comment: it appears in neither
+ * /issues/{n}/comments nor /pulls/{n}/comments, and GitHub leaves the
+ * notification's latest_comment_url null or pointing at an older comment.
+ * Reviews without a body are skipped — a bare approval asks for nothing, and
+ * a review that only bundles inline comments is handled by the batch path.
+ * Capped at 100 reviews (one page), same tradeoff as getPrReviewComments.
+ */
+function getLatestPrReviewWithBody({ owner, repo, prNumber }) {
+  const reviews = ghJson(
+    `api 'repos/${owner}/${repo}/pulls/${prNumber}/reviews?per_page=100'`
+  );
+  if (!Array.isArray(reviews)) return null;
+  const withBody = reviews.filter(
+    (r) => r.submitted_at && typeof r.body === "string" && r.body.trim() !== ""
+  );
+  if (withBody.length === 0) return null;
+  withBody.sort((a, b) => new Date(b.submitted_at) - new Date(a.submitted_at));
+  return withBody[0];
+}
+
+// REST reaction names ↔ GraphQL ReactionContent enum. Reviews have no REST
+// reactions endpoint, so review locks go through GraphQL (PullRequestReview
+// implements Reactable — verified via introspection 2027-01-01).
+const GRAPHQL_REACTION = {
+  "+1": "THUMBS_UP",
+  "-1": "THUMBS_DOWN",
+  laugh: "LAUGH",
+  hooray: "HOORAY",
+  confused: "CONFUSED",
+  heart: "HEART",
+  rocket: "ROCKET",
+  eyes: "EYES",
+};
+const REST_REACTION = Object.fromEntries(
+  Object.entries(GRAPHQL_REACTION).map(([rest, gql]) => [gql, rest])
+);
+
+function graphqlContent(content) {
+  const gql = GRAPHQL_REACTION[content];
+  if (!gql) throw new Error(`Unsupported reaction for reviews: ${content}`);
+  return gql;
+}
+
+function assertNodeId(nodeId) {
+  if (!/^[A-Za-z0-9_-]+$/.test(String(nodeId))) {
+    throw new Error(`Invalid GraphQL node id: ${nodeId}`);
+  }
+}
+
+/**
+ * Reactions on a PR review, in the same {content} shape as the REST
+ * endpoints (content uses REST names, e.g. "eyes").
+ */
+function getReviewReactions({ nodeId }) {
+  assertNodeId(nodeId);
+  const query =
+    `query($id:ID!){node(id:$id){... on PullRequestReview{` +
+    `reactions(first:100){nodes{content user{login}}}}}}`;
+  const data = ghJson(`api graphql -f query='${query}' -F id='${nodeId}'`);
+  const nodes = data?.data?.node?.reactions?.nodes || [];
+  return nodes.map((n) => ({
+    content: REST_REACTION[n.content] || n.content,
+    user: n.user,
+  }));
+}
+
+function addReviewReaction({ nodeId, content }) {
+  assertNodeId(nodeId);
+  const mutation =
+    `mutation($id:ID!,$c:ReactionContent!){addReaction(input:{subjectId:$id,content:$c}){reaction{content}}}`;
+  ghExec(
+    `api graphql -f query='${mutation}' -F id='${nodeId}' -F c='${graphqlContent(content)}'`
+  );
+}
+
+function removeReviewReaction({ nodeId, content }) {
+  assertNodeId(nodeId);
+  const mutation =
+    `mutation($id:ID!,$c:ReactionContent!){removeReaction(input:{subjectId:$id,content:$c}){reaction{content}}}`;
+  ghExec(
+    `api graphql -f query='${mutation}' -F id='${nodeId}' -F c='${graphqlContent(content)}'`
+  );
+}
+
+/**
  * Adds an emoji reaction to a PR review comment (inline diff comment).
  * Uses /pulls/comments/{id}/reactions — different from /issues/comments/{id}/reactions.
  */
@@ -262,6 +350,10 @@ module.exports = {
   removeIssueReaction,
   getLatestPrReviewComment,
   getLatestIssueComment,
+  getLatestPrReviewWithBody,
+  getReviewReactions,
+  addReviewReaction,
+  removeReviewReaction,
   getIssueTimeline,
   getPrReviewComments,
   getResolvedReviewCommentIds,

@@ -63,6 +63,10 @@ function makeGhAdapter(overrides = {}) {
     getIssueReactions: jest.fn().mockReturnValue([]),
     addIssueReaction: jest.fn(),
     removeIssueReaction: jest.fn(),
+    getLatestPrReviewWithBody: jest.fn().mockReturnValue(null),
+    getReviewReactions: jest.fn().mockReturnValue([]),
+    addReviewReaction: jest.fn(),
+    removeReviewReaction: jest.fn(),
     ...overrides,
   };
 }
@@ -1441,7 +1445,7 @@ describe("run – OpenClaw sendEvent fails", () => {
 });
 
 // ── run: mention without latest_comment_url on a PR conversation comment ────
-// Recorded 2026-12-29 on Husterknupp/kindheitsbuch-ephraim-jaron#16: GitHub
+// Recorded 2026-12-29 on PR #16 of a private repo: GitHub
 // delivered a "mention" notification with latest_comment_url === null for a
 // plain conversation comment. resolveActor's fallback found the comment, but
 // acquireLock only looked at inline review comments, found none, and the
@@ -1530,5 +1534,135 @@ describe("run – mention without latest_comment_url (conversation comment)", ()
     run(ghAdapter, oclAdapter);
 
     expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
+    // handled before: marked read so it is not re-checked every minute
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+  });
+});
+
+// ── run: approval with a review body, no comment ────────────────────────────
+// Recorded 2026-12-31 on PR #21 of a private repo: the owner
+// approved with "Lgtm. Merge, and deploy please". GitHub sent a "comment"
+// notification with latest_comment_url === null. The review is neither an
+// issue comment nor an inline comment, so the newest comment found was our own
+// older conversation reply, and the approval was dropped as a self-echo.
+
+describe("run – review with a body (approval text)", () => {
+  const REVIEW = {
+    id: 6573698657,
+    node_id: "PRR_kwDOWkFdqM8AAAABh9KuYQ",
+    user: { login: "Husterknupp" },
+    state: "APPROVED",
+    submitted_at: "2026-12-31T11:43:15Z",
+    body: "Lgtm. Merge, and deploy please ",
+  };
+  const OWN_COMMENT = {
+    id: 8252856453,
+    url: "https://api.github.com/repos/Husterknupp/hotel-metropol-incubator/issues/comments/8252856453",
+    created_at: "2026-12-31T11:36:15Z",
+    user: { login: "arostovd" },
+  };
+
+  function prCommentNotif() {
+    return makeNotification({
+      reason: "comment",
+      subject: {
+        type: "PullRequest",
+        url: "https://api.github.com/repos/Husterknupp/hotel-metropol-incubator/pulls/21",
+        latest_comment_url: null,
+      },
+    });
+  }
+
+  test("resolves the reviewer, locks the review and sends a review event", () => {
+    const notif = prCommentNotif();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue(OWN_COMMENT),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+      getLatestPrReviewWithBody: jest.fn().mockReturnValue(REVIEW),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(ghAdapter.addReviewReaction).toHaveBeenCalledWith({
+      nodeId: REVIEW.node_id,
+      content: "eyes",
+    });
+    expect(ghAdapter.addReaction).not.toHaveBeenCalled();
+    const [message, opts] = oclAdapter.sendEvent.mock.calls[0];
+    expect(message).toContain("review on PR #21");
+    expect(message).toContain("/pulls/21/reviews/6573698657");
+    expect(opts).toEqual({ deliver: false });
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+    expect(ghAdapter.addReviewReaction).toHaveBeenCalledWith({
+      nodeId: REVIEW.node_id,
+      content: "rocket",
+    });
+  });
+
+  test("a newer own comment still wins over an older review (self-echo)", () => {
+    const notif = prCommentNotif();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue({
+        ...OWN_COMMENT,
+        created_at: "2026-12-31T12:00:00Z",
+      }),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+      getLatestPrReviewWithBody: jest.fn().mockReturnValue(REVIEW),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
+    expect(ghAdapter.addReviewReaction).not.toHaveBeenCalled();
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+  });
+
+  test("an already locked review is not dispatched again, thread marked read", () => {
+    const notif = prCommentNotif();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue(OWN_COMMENT),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+      getLatestPrReviewWithBody: jest.fn().mockReturnValue(REVIEW),
+      getReviewReactions: jest.fn().mockReturnValue([{ content: "eyes" }]),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
+    expect(ghAdapter.addReviewReaction).not.toHaveBeenCalled();
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+  });
+});
+
+// ── run: resurfaced assignment that was handled before ──────────────────────
+// Recorded 2026-12-31 in a private repo: closing issue #1 re-flagged its
+// old "assign" notification (latest_comment_url === subject.url). The issue
+// already carried our 👀, so acquireLock found it locked — and the thread was
+// left unread and re-checked every minute for a day.
+
+describe("run – resurfaced, already locked assignment", () => {
+  test("marks the thread read without dispatching", () => {
+    const issueUrl = "https://api.github.com/repos/Husterknupp/hotel-metropol-incubator/issues/1";
+    const notif = makeNotification({
+      reason: "assign",
+      subject: { type: "Issue", url: issueUrl, latest_comment_url: issueUrl },
+    });
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getIssueReactions: jest.fn().mockReturnValue([{ id: 7, content: "eyes" }]),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
+    expect(ghAdapter.addIssueReaction).not.toHaveBeenCalled();
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
   });
 });
