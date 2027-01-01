@@ -359,18 +359,22 @@ function buildEventMessage(kind, notification, lock = null) {
  * bundled review, so the agent addresses them all in a single turn (issue #8)
  * instead of only the newest.
  */
-function buildPrReviewBatchMessage(prNumber, repoFull, comments) {
-  const list = comments
-    .map((c) => {
-      const body = (c.body || "").replace(/\s+/g, " ").trim().slice(0, 100);
-      // Include the direct link so the agent goes straight to each comment
-      // instead of searching for it.
-      const url = c.html_url ? ` (${c.html_url})` : "";
-      return `- comment ${c.id}${url}: ${body}`;
-    })
-    .join("\n");
+function buildPrReviewBatchMessage(prNumber, repoFull, comments, reviews = []) {
+  const describe = (kind, c) => {
+    const body = (c.body || "").replace(/\s+/g, " ").trim().slice(0, 100);
+    // Include the direct link so the agent goes straight to each comment
+    // instead of searching for it.
+    const url = c.html_url ? ` (${c.html_url})` : "";
+    return `- ${kind} ${c.id}${url}: ${body}`;
+  };
+  // Reviews with a body text (e.g. an approval with "Merge, please") ride
+  // along with the inline comments of the same review.
+  const list = [
+    ...reviews.map((r) => describe("review", r)),
+    ...comments.map((c) => describe("comment", c)),
+  ].join("\n");
   return (
-    `React to ${comments.length} review comment(s) on your PR #${prNumber} (repo ${repoFull}). ` +
+    `React to ${comments.length + reviews.length} review comment(s) on your PR #${prNumber} (repo ${repoFull}). ` +
     `Address every comment listed below and reply on its thread. ` +
     `Do not @-mention anyone — this was triggered automatically.` +
     CHANNEL_INSTRUCTION +
@@ -630,14 +634,60 @@ function handlePrReviewCommentBatch(notification, ghAdapter, oclAdapter) {
     }
   }
 
-  if (trusted.length === 0) {
+  // A review with a body text ("Lgtm. Merge, and deploy please") is neither an
+  // inline comment nor a conversation comment, so the loop above never sees
+  // it (PR #18 review, finding 1: reason=author has the same gap as
+  // mention/comment). Only the newest such review is considered — older ones
+  // were never locked and would replay history — and it is skipped when we
+  // ourselves acted after it (self-echo, same "newest wins" rule as
+  // getNewestComment).
+  const trustedReviews = [];
+  const review = ghAdapter.getLatestPrReviewWithBody({ owner, repo, prNumber });
+  if (review && review.user?.login !== SELF_ACTOR) {
+    const reviewTime = new Date(review.submitted_at).getTime();
+    const latestIssueComment = ghAdapter.getLatestIssueComment({
+      owner,
+      repo,
+      issueNumber: prNumber,
+    });
+    const selfTimes = comments
+      .filter((c) => c.user?.login === SELF_ACTOR)
+      .map((c) => new Date(c.created_at).getTime());
+    if (latestIssueComment?.user?.login === SELF_ACTOR) {
+      selfTimes.push(new Date(latestIssueComment.created_at).getTime());
+    }
+    const supersededBySelf = selfTimes.some((t) => t > reviewTime);
+    const reviewReactions = ghAdapter.getReviewReactions({ nodeId: review.node_id });
+    const reviewHandled = reviewReactions.some((r) => r.content === LOCK_REACTION);
+    if (!supersededBySelf && !reviewHandled) {
+      const author = review.user?.login;
+      if (author === TRUSTED_ACTOR) {
+        trustedReviews.push(review);
+      } else {
+        log("error", `Untrusted actor: ${author}`);
+        try {
+          oclAdapter.sendWarning(buildWarningMessage(author, repoFull));
+        } catch (err) {
+          log("error", `Failed to send warning: ${err.message}`);
+        }
+        try {
+          ghAdapter.addReviewReaction({ nodeId: review.node_id, content: LOCK_REACTION });
+        } catch (err) {
+          log("error", `Failed to lock review ${review.id}: ${err.message}`);
+        }
+      }
+    }
+  }
+
+  if (trusted.length === 0 && trustedReviews.length === 0) {
     log("no_op", `No unhandled trusted PR review comments: ${notification.id}`);
     ghAdapter.markThreadRead(notification.id);
     return;
   }
 
-  // Lock every trusted comment before dispatching so a concurrent poll won't
-  // double-process the batch.
+  // Lock every trusted comment and review before dispatching so a concurrent
+  // poll won't double-process the batch. `locked` holds lock objects as
+  // returned by acquireLock, for the outcome reactions below.
   const locked = [];
   for (const c of trusted) {
     try {
@@ -647,27 +697,30 @@ function handlePrReviewCommentBatch(notification, ghAdapter, oclAdapter) {
         commentId: String(c.id),
         content: LOCK_REACTION,
       });
-      locked.push(c);
+      locked.push({ commentId: String(c.id), lockType: "pr_review" });
     } catch (err) {
       log("error", `Failed to lock comment ${c.id}: ${err.message}`);
     }
   }
+  for (const r of trustedReviews) {
+    try {
+      ghAdapter.addReviewReaction({ nodeId: r.node_id, content: LOCK_REACTION });
+      locked.push({ commentId: r.node_id, lockType: "review" });
+    } catch (err) {
+      log("error", `Failed to lock review ${r.id}: ${err.message}`);
+    }
+  }
 
-  const message = buildPrReviewBatchMessage(prNumber, repoFull, trusted);
+  const message = buildPrReviewBatchMessage(prNumber, repoFull, trusted, trustedReviews);
 
   try {
     oclAdapter.sendEvent(message, { deliver: false });
     ghAdapter.markThreadRead(notification.id);
-    for (const c of locked) {
+    for (const lock of locked) {
       try {
-        addOutcomeReaction(
-          notification,
-          { commentId: String(c.id), lockType: "pr_review" },
-          ghAdapter,
-          SUCCESS_REACTION
-        );
+        addOutcomeReaction(notification, lock, ghAdapter, SUCCESS_REACTION);
       } catch (reactErr) {
-        log("error", `Failed to add success reaction to ${c.id}: ${reactErr.message}`);
+        log("error", `Failed to add success reaction to ${lock.commentId}: ${reactErr.message}`);
       }
     }
     log("pr_review_comment", message);
@@ -692,16 +745,11 @@ function handlePrReviewCommentBatch(notification, ghAdapter, oclAdapter) {
     if (err.code === "ETIMEDOUT") {
       log("pending", `sendEvent exceeded timeout for batch, assuming turn is still running: ${err.message}`);
       ghAdapter.markThreadRead(notification.id);
-      for (const c of locked) {
+      for (const lock of locked) {
         try {
-          addOutcomeReaction(
-            notification,
-            { commentId: String(c.id), lockType: "pr_review" },
-            ghAdapter,
-            TIMEOUT_REACTION
-          );
+          addOutcomeReaction(notification, lock, ghAdapter, TIMEOUT_REACTION);
         } catch (reactErr) {
-          log("error", `Failed to add timeout reaction to ${c.id}: ${reactErr.message}`);
+          log("error", `Failed to add timeout reaction to ${lock.commentId}: ${reactErr.message}`);
         }
       }
       return;
@@ -716,16 +764,11 @@ function handlePrReviewCommentBatch(notification, ghAdapter, oclAdapter) {
     // stays in place alongside 😕: the batch is left visibly stuck rather
     // than silently retried, and needs a human to clear 👀 once the
     // underlying cause is fixed.
-    for (const c of locked) {
+    for (const lock of locked) {
       try {
-        addOutcomeReaction(
-          notification,
-          { commentId: String(c.id), lockType: "pr_review" },
-          ghAdapter,
-          ERROR_REACTION
-        );
+        addOutcomeReaction(notification, lock, ghAdapter, ERROR_REACTION);
       } catch (reactErr) {
-        log("error", `Failed to add error reaction to ${c.id}: ${reactErr.message}`);
+        log("error", `Failed to add error reaction to ${lock.commentId}: ${reactErr.message}`);
       }
     }
   }

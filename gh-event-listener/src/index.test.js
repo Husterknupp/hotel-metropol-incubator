@@ -64,6 +64,7 @@ function makeGhAdapter(overrides = {}) {
     addIssueReaction: jest.fn(),
     removeIssueReaction: jest.fn(),
     getLatestPrReviewWithBody: jest.fn().mockReturnValue(null),
+    getLatestIssueComment: jest.fn().mockReturnValue(null),
     getReviewReactions: jest.fn().mockReturnValue([]),
     addReviewReaction: jest.fn(),
     removeReviewReaction: jest.fn(),
@@ -1663,6 +1664,168 @@ describe("run – resurfaced, already locked assignment", () => {
 
     expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
     expect(ghAdapter.addIssueReaction).not.toHaveBeenCalled();
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+  });
+});
+
+// ── run: approval text on a notification with reason=author ─────────────────
+// Review finding on PR #18: the review-body fix covered mention/comment only.
+// reason=author on a PullRequest without latest_comment_url goes to the batch
+// path, which read inline comments only and marked the thread read.
+
+describe("run – review with a body on a reason=author PR notification", () => {
+  const REVIEW = {
+    id: 6573698657,
+    node_id: "PRR_kwDOWkFdqM8AAAABh9KuYQ",
+    user: { login: "Husterknupp" },
+    state: "APPROVED",
+    submitted_at: "2026-12-31T11:43:15Z",
+    html_url: "https://github.com/Husterknupp/hotel-metropol-incubator/pull/21#pullrequestreview-6573698657",
+    body: "Lgtm. Merge, and deploy please ",
+  };
+  const OWN_COMMENT = {
+    id: 8252856453,
+    created_at: "2026-12-31T11:36:15Z",
+    user: { login: "arostovd" },
+  };
+
+  function authorNotif() {
+    return makeNotification({
+      reason: "author",
+      subject: {
+        type: "PullRequest",
+        url: "https://api.github.com/repos/Husterknupp/hotel-metropol-incubator/pulls/21",
+        latest_comment_url: null,
+      },
+    });
+  }
+
+  test("locks the review, sends one event that names it, marks read, adds the outcome reaction", () => {
+    const notif = authorNotif();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue(OWN_COMMENT),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+      getPrReviewComments: jest.fn().mockReturnValue([]),
+      getLatestPrReviewWithBody: jest.fn().mockReturnValue(REVIEW),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(ghAdapter.addReviewReaction).toHaveBeenCalledWith({
+      nodeId: REVIEW.node_id,
+      content: "eyes",
+    });
+    expect(oclAdapter.sendEvent).toHaveBeenCalledTimes(1);
+    const [message, opts] = oclAdapter.sendEvent.mock.calls[0];
+    expect(message).toContain("PR #21");
+    expect(message).toContain("review 6573698657");
+    expect(message).toContain("Lgtm. Merge, and deploy please");
+    expect(opts).toEqual({ deliver: false });
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+    expect(ghAdapter.addReviewReaction).toHaveBeenCalledWith({
+      nodeId: REVIEW.node_id,
+      content: "rocket",
+    });
+  });
+
+  test("a review and its inline comments go out in one event", () => {
+    const notif = authorNotif();
+    const inline = {
+      id: 9001,
+      user: { login: "Husterknupp" },
+      body: "rename this",
+      created_at: "2026-12-31T11:43:00Z",
+      html_url: "https://github.com/x/y/pull/21#discussion_r9001",
+    };
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue(OWN_COMMENT),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(inline),
+      getPrReviewComments: jest.fn().mockReturnValue([inline]),
+      getLatestPrReviewWithBody: jest.fn().mockReturnValue(REVIEW),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(oclAdapter.sendEvent).toHaveBeenCalledTimes(1);
+    const message = oclAdapter.sendEvent.mock.calls[0][0];
+    expect(message).toContain("comment 9001");
+    expect(message).toContain("review 6573698657");
+    expect(ghAdapter.addPrReviewCommentReaction).toHaveBeenCalledWith(
+      expect.objectContaining({ commentId: "9001", content: "eyes" })
+    );
+    expect(ghAdapter.addReviewReaction).toHaveBeenCalledWith({
+      nodeId: REVIEW.node_id,
+      content: "eyes",
+    });
+  });
+
+  test("an already locked review is not dispatched again, thread marked read", () => {
+    const notif = authorNotif();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue(OWN_COMMENT),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+      getPrReviewComments: jest.fn().mockReturnValue([]),
+      getLatestPrReviewWithBody: jest.fn().mockReturnValue(REVIEW),
+      getReviewReactions: jest.fn().mockReturnValue([{ content: "eyes" }]),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
+    expect(ghAdapter.addReviewReaction).not.toHaveBeenCalled();
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+  });
+
+  test("a newer own comment wins over an older review (self-echo, nothing sent)", () => {
+    const notif = authorNotif();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue({
+        ...OWN_COMMENT,
+        created_at: "2026-12-31T12:00:00Z",
+      }),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+      getPrReviewComments: jest.fn().mockReturnValue([]),
+      getLatestPrReviewWithBody: jest.fn().mockReturnValue(REVIEW),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
+    expect(ghAdapter.addReviewReaction).not.toHaveBeenCalled();
+    expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
+  });
+
+  test("a stranger's review body: warning and lock, no event", () => {
+    const notif = authorNotif();
+    const ghAdapter = makeGhAdapter({
+      getNotifications: jest.fn().mockReturnValue([notif]),
+      getLatestIssueComment: jest.fn().mockReturnValue(OWN_COMMENT),
+      getLatestPrReviewComment: jest.fn().mockReturnValue(null),
+      getPrReviewComments: jest.fn().mockReturnValue([]),
+      getLatestPrReviewWithBody: jest.fn().mockReturnValue({
+        ...REVIEW,
+        user: { login: "someone-else" },
+      }),
+    });
+    const oclAdapter = makeOclAdapter();
+
+    run(ghAdapter, oclAdapter);
+
+    expect(oclAdapter.sendWarning).toHaveBeenCalledTimes(1);
+    expect(oclAdapter.sendWarning.mock.calls[0][0]).toContain("someone-else");
+    expect(oclAdapter.sendEvent).not.toHaveBeenCalled();
+    expect(ghAdapter.addReviewReaction).toHaveBeenCalledWith({
+      nodeId: REVIEW.node_id,
+      content: "eyes",
+    });
     expect(ghAdapter.markThreadRead).toHaveBeenCalledWith(notif.id);
   });
 });
